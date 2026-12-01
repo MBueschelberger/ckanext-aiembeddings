@@ -1,0 +1,4 @@
+aiembeddings:
+  output: aiembeddings/aiembeddings.js
+  contents:
+    - aiembeddings.js

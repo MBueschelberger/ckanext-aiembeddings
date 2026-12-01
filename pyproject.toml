@@ -1,0 +1,85 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ckanext-aiembeddings"
+version = "0.0.0"
+description = "CKAN extension that chunks and embeds documents and stores the vectors in Milvus for AI applications"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "Thomas Hanke", email = "thomas.hanke@iwm.fraunhofer.de" }]
+maintainers = [{ name = "Matthias Büschelberger" }]
+keywords = ["CKAN", "ckanext", "AI", "embeddings", "Milvus", "vector search", "RAG"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "requests>=2.33.0",
+    "urllib3>=2.8.0",
+    "sqlalchemy>=1.4,<2",
+    "python-dateutil>=2.8",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pre-commit>=4.0",
+    "bumpver>=2023.1129",
+    "pip-audit>=2.10.1",
+    "build>=1.2",
+    "twine>=5.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/MBueschelberger/ckanext-aiembeddings"
+Repository = "https://github.com/MBueschelberger/ckanext-aiembeddings"
+Issues = "https://github.com/MBueschelberger/ckanext-aiembeddings/issues"
+
+[project.entry-points."ckan.plugins"]
+aiembeddings = "ckanext.aiembeddings.plugin:AiembeddingsPlugin"
+
+[tool.setuptools.packages.find]
+include = ["ckanext", "ckanext.*"]
+
+[tool.setuptools.package-data]
+"ckanext.aiembeddings" = ["templates/**/*.html", "assets/*.js", "assets/*.yml"]
+
+[tool.black]
+line-length = 100
+target-version = ["py310"]
+
+[tool.isort]
+profile = "black"
+line_length = 100
+known_first_party = ["ckanext"]
+
+[tool.bandit]
+exclude_dirs = ["tests"]
+
+[tool.bumpver]
+current_version = "0.0.0"
+version_pattern = "MAJOR.MINOR.PATCH"
+commit_message = "bump version {old_version} -> {new_version}"
+tag_message = "{new_version}"
+tag = true
+commit = true
+push = true
+
+[tool.bumpver.file_patterns]
+"pyproject.toml" = ['^version = "{version}"', '^current_version = "{version}"']
+
+[tool.pylint.messages_control]
+disable = [
+    "too-few-public-methods",
+    "duplicate-code",
+    "invalid-name",
+]
