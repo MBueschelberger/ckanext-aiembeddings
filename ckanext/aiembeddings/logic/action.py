@@ -16,7 +16,7 @@ from dateutil.parser import isoparse as parse_iso_date
 from dateutil.parser import parse as parse_date
 
 from ckanext.aiembeddings import backend, db
-from ckanext.aiembeddings.tasks import update
+from ckanext.aiembeddings.tasks import sync_metadata, update
 
 if toolkit.check_ckan_version("2.10"):
     from ckan.types import Context  # pylint: disable=ungrouped-imports
@@ -439,6 +439,196 @@ def aiembeddings_update_status(context: Context, data_dict: dict[str, Any]) -> d
     return status
 
 
+def aiembeddings_sync_metadata(context: Context, data_dict: dict[str, Any]) -> bool:
+    """Sync dataset metadata to Milvus vectors without re-embedding.
+
+    Triggered by after_dataset_update to keep Milvus metadata in sync
+    with CKAN dataset metadata changes.
+
+    Args:
+        context: CKAN context
+        data_dict: Must include 'pkg_id' (dataset ID)
+
+    Returns:
+        bool: True if sync job was enqueued
+    """
+    toolkit.check_access("aiembeddings_sync_metadata", context, data_dict)
+
+    dataset_id = toolkit.get_or_bust(data_dict, "pkg_id")
+    try:
+        pkg_dict = toolkit.get_action("package_show")(context, {"id": dataset_id})
+    except (toolkit.ObjectNotFound, toolkit.NotAuthorized):
+        log.error("Cannot get package with id: %s", dataset_id)
+        return False
+
+    callback_url = toolkit.url_for(
+        "api.action", ver=3, logic_function="aiembeddings_hook", qualified=True
+    )
+
+    queue = DEFAULT_QUEUE_NAME
+    last_updated = str(datetime.datetime.utcnow())
+
+    task = {
+        "entity_id": dataset_id,
+        "entity_type": "package",
+        "task_type": "aiembeddings",
+        "last_updated": last_updated,
+        "state": "submitting",
+        "key": "aiembeddings_sync",
+        "value": "{}",
+        "error": "{}",
+        "detail": "",
+    }
+
+    try:
+        existing_task = toolkit.get_action("task_status_show")(
+            {"ignore_auth": True},
+            {"entity_id": dataset_id, "task_type": "aiembeddings", "key": "aiembeddings_sync"},
+        )
+        task["id"] = existing_task["id"]
+    except toolkit.ObjectNotFound:
+        pass
+
+    job = toolkit.enqueue_job(
+        sync_metadata,
+        [pkg_dict["name"], dataset_id, callback_url, last_updated],
+        title=f'aiembeddings metadata_sync "{dataset_id}"',
+        queue=queue,
+    )
+
+    log.debug("Enqueued metadata sync job %s for dataset %s", job.id, dataset_id)
+
+    try:
+        db.add_pending_job(
+            job.id,
+            job_type="aiembeddings",
+            metadata={"pkg_id": dataset_id},
+            result_url=callback_url,
+        )
+    except sa.exc.IntegrityError:
+        log.warning("Job %s already exists in db", job.id)
+
+    task["value"] = json.dumps({"job_id": job.id})
+    task["state"] = "pending"
+    task["last_updated"] = str(datetime.datetime.utcnow())
+    session = model.meta.create_local_session()
+    try:
+        toolkit.get_action("task_status_update")({"session": session, "ignore_auth": True}, task)
+    finally:
+        session.close()
+
+    return True
+
+
+def aiembeddings_cleanup(  # pylint: disable=too-many-locals
+    context: Context, data_dict: dict[str, Any]
+) -> dict[str, Any]:
+    """Find and remove orphaned vectors from Milvus.
+
+    Compares dataset_ids in Milvus against CKAN and deletes vectors
+    for datasets that no longer exist in CKAN.
+
+    Args:
+        context: CKAN context
+        data_dict: Optional 'dry_run' (bool, default True)
+
+    Returns:
+        dict with 'orphaned' (list of removed dataset_ids) and 'deleted_count'
+    """
+    toolkit.check_access("aiembeddings_cleanup", context, data_dict)
+
+    dry_run = data_dict.get("dry_run", True)
+
+    milvus_url = toolkit.config.get("ckanext.aiembeddings.milvus_url", "")
+    collection_name = backend.sanitize_string(
+        toolkit.config.get("ckanext.aiembeddings.collection_name", "default")
+    ).lower()
+    milvus_token = toolkit.config.get("ckanext.aiembeddings.milvus_token")
+
+    if not milvus_url:
+        return {"orphaned": [], "deleted_count": 0, "error": "No Milvus URL configured"}
+
+    if not backend.milvus_check_collection(
+        milvus_url=milvus_url, name=collection_name, milvus_token=milvus_token
+    ):
+        return {"orphaned": [], "deleted_count": 0, "error": "Collection does not exist"}
+
+    milvus_dataset_ids = backend.milvus_get_distinct_dataset_ids(
+        milvus_url=milvus_url,
+        collection_name=collection_name,
+        milvus_token=milvus_token,
+    )
+
+    log.info("Found %s datasets in Milvus", len(milvus_dataset_ids))
+
+    orphaned = []
+    for dataset_id in milvus_dataset_ids:
+        reason = None
+        try:
+            pkg = toolkit.get_action("package_show")({"ignore_auth": True}, {"id": dataset_id})
+            if pkg.get("state") == "deleted":
+                reason = "trashed"
+        except toolkit.ObjectNotFound:
+            reason = "purged"
+
+        if reason:
+            vectors = backend.milvus_query_vectors(
+                milvus_url=milvus_url,
+                collection_name=collection_name,
+                filter=f'dataset_id == "{dataset_id}"',
+                output_fields=["dataset_url", "title", "description"],
+                milvus_token=milvus_token,
+                limit=1,
+            )
+            info = {
+                "dataset_id": dataset_id,
+                "reason": reason,
+                "dataset_url": vectors[0].get("dataset_url", "") if vectors else "",
+                "title": vectors[0].get("title", "") if vectors else "",
+                "description": vectors[0].get("description", "")[:200] if vectors else "",
+            }
+            orphaned.append(info)
+
+    log.info("Found %s orphaned datasets in Milvus", len(orphaned))
+
+    deleted_count = 0
+    if not dry_run:
+        for entry in orphaned:
+            result = backend.milvus_delete_vectors(
+                milvus_url=milvus_url,
+                collection_name=collection_name,
+                filter=f'dataset_id == "{entry["dataset_id"]}"',
+                milvus_token=milvus_token,
+            )
+            count = result.get("data", {}).get("deleteCount", 0)
+            deleted_count += count
+            log.info("Deleted %s orphaned vectors for dataset %s", count, entry["dataset_id"])
+
+    return {
+        "orphaned": orphaned,
+        "deleted_count": deleted_count,
+        "dry_run": dry_run,
+    }
+
+
+@toolkit.chained_action
+def dataset_purge(original_action, context: Context, data_dict: dict[str, Any]):
+    """Chained side-effect: delete Milvus vectors before purging a dataset.
+
+    IPackageController has no purge hook, so this uses chained_action
+    to mirror the after_dataset_delete side-effect for purge operations.
+    """
+    dataset_id = data_dict.get("id")
+    if dataset_id:
+        try:
+            count = backend.delete_vectors_for_dataset(dataset_id)
+            if count:
+                log.info("Pre-purge: deleted %s vectors for dataset %s", count, dataset_id)
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            log.error("Pre-purge vector deletion failed for %s: %s", dataset_id, e)
+    return original_action(context, data_dict)
+
+
 def get_actions():
     """Return the action functions provided by this extension."""
     actions = {
@@ -446,5 +636,8 @@ def get_actions():
         "aiembeddings_update": aiembeddings_update,
         "aiembeddings_update_status": aiembeddings_update_status,
         "aiembeddings_hook": aiembeddings_hook,
+        "aiembeddings_sync_metadata": aiembeddings_sync_metadata,
+        "aiembeddings_cleanup": aiembeddings_cleanup,
+        "dataset_purge": dataset_purge,
     }
     return actions

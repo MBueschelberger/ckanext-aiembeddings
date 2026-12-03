@@ -1,5 +1,7 @@
 """Flask blueprint and views for the aiembeddings CKAN extension."""
 
+import json
+
 from ckan.common import _, current_user
 from ckan.lib import base
 from ckan.plugins import toolkit
@@ -7,9 +9,42 @@ from ckan.types import Context
 from flask import Blueprint, request
 from flask.views import MethodView
 
+from ckanext.aiembeddings import db
 from ckanext.aiembeddings.helpers import aiembeddings_service_available, aiembeddings_show_tools
 
 log = __import__("logging").getLogger(__name__)
+
+
+def _get_sync_status(context, dataset_id):
+    """Get metadata sync task status for a dataset."""
+    try:
+        task = toolkit.get_action("task_status_show")(
+            context,
+            {
+                "entity_id": dataset_id,
+                "task_type": "aiembeddings",
+                "key": "aiembeddings_sync",
+            },
+        )
+        sync_info = {
+            "state": task.get("state", ""),
+            "last_updated": task.get("last_updated", ""),
+            "error": task.get("error", ""),
+        }
+        value = task.get("value", "{}")
+        try:
+            job_id = json.loads(value).get("job_id")
+        except (ValueError, TypeError):
+            job_id = None
+        if job_id:
+            db_job = db.get_job(job_id)
+            if db_job and db_job.get("logs"):
+                sync_info["logs"] = db_job["logs"]
+        return sync_info
+    except toolkit.ObjectNotFound:
+        return None
+    except Exception:  # pylint: disable=broad-exception-caught
+        return None
 
 
 blueprint = Blueprint("aiembeddings", __name__)
@@ -61,6 +96,8 @@ class AiembeddingsView(MethodView):
                 )
             else:
                 status = {}
+
+            sync_status = _get_sync_status(context, pkg_dict["id"])
         except toolkit.ObjectNotFound:
             base.abort(404, "Dataset not found")
         except toolkit.NotAuthorized:
@@ -74,6 +111,7 @@ class AiembeddingsView(MethodView):
                 "pkg_dict": pkg_dict,
                 "resources": pdf_ressources,
                 "status": status,
+                "sync_status": sync_status,
                 "service_status": aiembeddings_service_available(),
                 "refresh_rate": 10,
             },
@@ -118,7 +156,8 @@ class StatusView(MethodView):
             base.abort(404, "Dataset not found")
         except toolkit.NotAuthorized:
             base.abort(403, _("Not authorized to see this page"))
-        return {"pkg_dict": pkg_dict, "status": status}
+        sync_status = _get_sync_status(context, pkg_dict["id"])
+        return {"pkg_dict": pkg_dict, "status": status, "sync_status": sync_status}
 
 
 blueprint.add_url_rule(
