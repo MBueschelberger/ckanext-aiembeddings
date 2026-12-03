@@ -110,6 +110,7 @@ class AiembeddingsPlugin(p.SingletonPlugin):
             milvus_url=resource_dict["milvusUrl"],
             collection_name=resource_dict["milvusCollection"],
             filter=f'dataset_id == "{dataset_id}" and source == "{source_url}"',
+            milvus_token=p.toolkit.config.get("ckanext.aiembeddings.milvus_token"),
         )
         status = deletion_result["code"]
         if status == 0:
@@ -133,7 +134,18 @@ class AiembeddingsPlugin(p.SingletonPlugin):
     # IPackageController
 
     def after_dataset_update(self, context: Context, pkg_dict: dict[str, Any]):
-        """Enqueue a Milvus metadata sync after a dataset has been updated."""
+        """Enqueue a Milvus metadata sync after a dataset has been updated.
+
+        Skipped if the update was caused by the extension's own maintenance of its derived
+        resources (flagged via ``backend.SKIP_METADATA_SYNC_CONTEXT_KEY`` in the context).
+        """
+        if context.get(backend.SKIP_METADATA_SYNC_CONTEXT_KEY):
+            log.debug(
+                "after_dataset_update for dataset %s caused by internal resource change, "
+                "skipping metadata sync",
+                pkg_dict.get("id", "unknown"),
+            )
+            return
         log.info("after_dataset_update triggered for dataset %s", pkg_dict.get("id", "unknown"))
         context = {"model": model, "ignore_auth": True}
         try:

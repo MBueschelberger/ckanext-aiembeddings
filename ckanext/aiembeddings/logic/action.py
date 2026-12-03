@@ -131,12 +131,15 @@ def aiembeddings_delete(context: Context, data_dict: dict[str, Any]) -> dict[str
     md_file_urls = [md_file["url"] for md_file in md_files]
     if ready_for_task(context, dataset_id, status):
         if md_file_urls:
+            # Deleting derived resources must not trigger a metadata sync via
+            # after_dataset_update; copy so the caller's context stays untouched.
+            delete_context = dict(context, **{backend.SKIP_METADATA_SYNC_CONTEXT_KEY: True})
             for url in md_file_urls:
                 resources = backend.resource_search(
                     context, dataset_id, first_only=False, hadPrimarySource=url
                 )
                 for resource in resources:
-                    toolkit.get_action("resource_delete")(context, resource)
+                    toolkit.get_action("resource_delete")(delete_context, resource)
         return True
     return False
 

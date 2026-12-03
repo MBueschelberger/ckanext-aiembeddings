@@ -27,6 +27,13 @@ DOWNLOAD_TIMEOUT = 600  # 10 minutes for downloads
 UPLOAD_TIMEOUT = 600  # 10 minutes for uploads
 EMBEDDING_TIMEOUT = 1800  # 30 minutes for embeddings
 
+# Context flag set on CKAN actions that maintain the extension's own derived resources
+# (.chunks/.embedding uploads and deletions). CKAN passes the caller's context through
+# resource_create/resource_update/resource_delete -> package_update ->
+# IPackageController.after_dataset_update, where the flag suppresses the redundant
+# Milvus metadata sync.
+SKIP_METADATA_SYNC_CONTEXT_KEY = "aiembeddings_skip_metadata_sync"
+
 log = logging.getLogger(__name__)
 
 if not SSL_VERIFY:
@@ -366,8 +373,9 @@ def file_upload(  # pylint: disable=too-many-arguments,too-many-positional-argum
         if extras:
             data_dict.update(extras)
 
-        # Use CKAN actions instead of REST API
-        context = {"ignore_auth": True}
+        # Use CKAN actions instead of REST API. The internal upload must not trigger a
+        # metadata sync via after_dataset_update; the embedding job writes fresh metadata.
+        context = {"ignore_auth": True, SKIP_METADATA_SYNC_CONTEXT_KEY: True}
 
         if res_id:
             data_dict["id"] = res_id
