@@ -27,6 +27,13 @@ DOWNLOAD_TIMEOUT = 600  # 10 minutes for downloads
 UPLOAD_TIMEOUT = 600  # 10 minutes for uploads
 EMBEDDING_TIMEOUT = 1800  # 30 minutes for embeddings
 
+# Context flag set on CKAN actions that maintain the extension's own derived resources
+# (.chunks/.embedding uploads and deletions). CKAN passes the caller's context through
+# resource_create/resource_update/resource_delete -> package_update ->
+# IPackageController.after_dataset_update, where the flag suppresses the redundant
+# Milvus metadata sync.
+SKIP_METADATA_SYNC_CONTEXT_KEY = "aiembeddings_skip_metadata_sync"
+
 log = logging.getLogger(__name__)
 
 if not SSL_VERIFY:
@@ -366,8 +373,9 @@ def file_upload(  # pylint: disable=too-many-arguments,too-many-positional-argum
         if extras:
             data_dict.update(extras)
 
-        # Use CKAN actions instead of REST API
-        context = {"ignore_auth": True}
+        # Use CKAN actions instead of REST API. The internal upload must not trigger a
+        # metadata sync via after_dataset_update; the embedding job writes fresh metadata.
+        context = {"ignore_auth": True, SKIP_METADATA_SYNC_CONTEXT_KEY: True}
 
         if res_id:
             data_dict["id"] = res_id
@@ -466,7 +474,7 @@ def milvus_create_collection(
 ) -> bytes:
     """Creates a Milvus collection."""
     with managed_session() as session:
-        headers = prepare_headers(f"Bearer:{milvus_token}" if milvus_token else "")
+        headers = prepare_headers(f"Authorization:Bearer {milvus_token}" if milvus_token else "")
         headers.update({"Content-Type": "application/json", "accept": "application/json"})
 
         j_data = {
@@ -477,6 +485,7 @@ def milvus_create_collection(
             "dimension": 896,
             "metric_type": "L2",
             "autoId": True,
+            "enableDynamicField": True,
         }
 
         result = session.post(
@@ -498,7 +507,7 @@ def milvus_check_collection(
 ) -> bool:
     """Checks if a Milvus collection exists."""
     with managed_session() as session:
-        headers = prepare_headers(f"Bearer:{milvus_token}" if milvus_token else "")
+        headers = prepare_headers(f"Authorization:Bearer {milvus_token}" if milvus_token else "")
         headers.update({"Content-Type": "application/json", "accept": "application/json"})
 
         j_data = {"collectionName": name}
@@ -526,7 +535,7 @@ def milvus_delete_vectors(
 ) -> dict[str, Any]:
     """Deletes vectors from Milvus collection."""
     with managed_session() as session:
-        headers = prepare_headers(f"Bearer:{milvus_token}" if milvus_token else "")
+        headers = prepare_headers(f"Authorization:Bearer {milvus_token}" if milvus_token else "")
 
         j_data = {"collectionName": collection_name, "filter": filter}
 
@@ -542,6 +551,140 @@ def milvus_delete_vectors(
         )
         result.raise_for_status()
         return result.json()
+
+
+def milvus_get_distinct_dataset_ids(
+    milvus_url: str,
+    collection_name: str,
+    milvus_token: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> list[str]:
+    """Returns all distinct dataset_id values from a Milvus collection."""
+    entities = milvus_query_vectors(
+        milvus_url=milvus_url,
+        collection_name=collection_name,
+        filter="dataset_id != ''",
+        output_fields=["dataset_id"],
+        milvus_token=milvus_token,
+        timeout=timeout,
+        limit=1000,
+    )
+    return list({e["dataset_id"] for e in entities if "dataset_id" in e})
+
+
+def milvus_query_vectors(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    milvus_url: str,
+    collection_name: str,
+    filter: str,  # pylint: disable=redefined-builtin
+    output_fields: list[str],
+    milvus_token: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT,
+    limit: int = 1000,
+) -> list[dict[str, Any]]:
+    """Queries vectors from Milvus collection by filter, handling pagination."""
+    all_entities = []
+    offset = 0
+
+    with managed_session() as session:
+        headers = prepare_headers(f"Authorization:Bearer {milvus_token}" if milvus_token else "")
+        headers.update({"Content-Type": "application/json", "accept": "application/json"})
+
+        while True:
+            j_data = {
+                "collectionName": collection_name,
+                "filter": filter,
+                "outputFields": output_fields,
+                "limit": limit,
+                "offset": offset,
+            }
+
+            result = session.post(
+                f"{milvus_url}/v2/vectordb/entities/query",
+                json=j_data,
+                headers=headers,
+                verify=SSL_VERIFY,
+                timeout=timeout,
+            )
+            result.raise_for_status()
+            data = result.json().get("data", [])
+            if not data:
+                break
+            all_entities.extend(data)
+            if len(data) < limit:
+                break
+            offset += limit
+
+    return all_entities
+
+
+def milvus_update_dataset_metadata(  # pylint: disable=R0913,R0917,R0914
+    milvus_url: str,
+    collection_name: str,
+    dataset_id: str,
+    new_metadata: dict[str, Any],
+    milvus_token: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> dict[str, Any] | None:
+    """
+    Updates package-level metadata on all vectors for a dataset.
+
+    Queries all vectors, deletes them, and re-inserts with updated metadata.
+    Vector data and per-chunk fields (chunk_id, chunks, start, end, view_url)
+    are preserved.
+    """
+    CHUNK_LEVEL_FIELDS = {"id", "chunk_id", "chunks", "vector", "start", "end", "view_url"}
+
+    output_fields = ["vector", "chunk_id", "chunks", "start", "end", "view_url"]
+    entities = milvus_query_vectors(
+        milvus_url=milvus_url,
+        collection_name=collection_name,
+        filter=f'dataset_id == "{dataset_id}"',
+        output_fields=output_fields,
+        milvus_token=milvus_token,
+        timeout=timeout,
+    )
+
+    if not entities:
+        return None
+
+    deletion_result = milvus_delete_vectors(
+        milvus_url=milvus_url,
+        collection_name=collection_name,
+        filter=f'dataset_id == "{dataset_id}"',
+        milvus_token=milvus_token,
+        timeout=timeout,
+    )
+    log.info(
+        "Deleted %s vectors for metadata update",
+        deletion_result.get("data", {}).get("deleteCount", 0),
+    )
+
+    updated_data = []
+    for entity in entities:
+        updated_entity = {k: v for k, v in entity.items() if k in CHUNK_LEVEL_FIELDS and k != "id"}
+        updated_entity.update(new_metadata)
+        updated_data.append(updated_entity)
+
+    with managed_session() as session:
+        headers = prepare_headers(f"Authorization:Bearer {milvus_token}" if milvus_token else "")
+        headers.update({"Content-Type": "application/json", "accept": "application/json"})
+
+        result = None
+        for i in range(0, len(updated_data), 100):
+            batch = updated_data[i : i + 100]
+            j_data = {"collectionName": collection_name, "data": batch}
+
+            log.info("Re-inserting batch %s with updated metadata", i // 100 + 1)
+            result = session.post(
+                f"{milvus_url}/v2/vectordb/entities/insert",
+                json=j_data,
+                headers=headers,
+                verify=SSL_VERIFY,
+                timeout=timeout,
+            )
+            result.raise_for_status()
+
+        return result.json() if result else None
 
 
 # pylint: disable-next=too-many-arguments,too-many-positional-arguments,too-many-locals
@@ -579,7 +722,9 @@ def upload_vector_entity(
         return None
     try:
         with managed_session() as session:
-            headers = prepare_headers(f"Bearer:{milvus_token}" if milvus_token else "")
+            headers = prepare_headers(
+                f"Authorization:Bearer {milvus_token}" if milvus_token else ""
+            )
             headers.update({"Content-Type": "application/json", "accept": "application/json"})
 
             # Prepare metadata for each chunk
@@ -644,3 +789,28 @@ def upload_vector_entity(
         raise VectorError(f"Vector upload failed: {e}") from e
     except Exception as e:
         raise VectorError(f"Vector upload error: {e}") from e
+
+
+def delete_vectors_for_dataset(dataset_id: str) -> int:
+    """Delete all Milvus vectors for a dataset, reading config from CKAN.
+
+    Returns the number of deleted vectors, or 0 if Milvus is not configured.
+    """
+    milvus_url = toolkit.config.get("ckanext.aiembeddings.milvus_url", "")
+    collection_name = sanitize_string(
+        toolkit.config.get("ckanext.aiembeddings.collection_name", "default")
+    ).lower()
+    milvus_token = toolkit.config.get("ckanext.aiembeddings.milvus_token")
+    if not milvus_url:
+        return 0
+    if not milvus_check_collection(
+        milvus_url=milvus_url, name=collection_name, milvus_token=milvus_token
+    ):
+        return 0
+    result = milvus_delete_vectors(
+        milvus_url=milvus_url,
+        collection_name=collection_name,
+        filter=f'dataset_id == "{dataset_id}"',
+        milvus_token=milvus_token,
+    )
+    return result.get("data", {}).get("deleteCount", 0)

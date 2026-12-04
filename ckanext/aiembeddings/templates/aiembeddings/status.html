@@ -68,6 +68,44 @@
       </tbody>
     </table>
   </form>
+  {% if sync_status %}
+  <hr class="mt-0">
+  <div>
+    <h3>{{ _('Milvus Metadata Sync') }}</h3>
+    <table class="table table-bordered table-sm">
+      <tr>
+        <th style="width:150px">{{ _('Status') }}</th>
+        <td>
+          {% if sync_status.state == 'complete' %}
+            <span class="badge bg-success">{{ sync_status.state }}</span>
+          {% elif sync_status.state == 'error' %}
+            <span class="badge bg-danger">{{ sync_status.state }}</span>
+          {% elif sync_status.state %}
+            <span class="badge bg-warning">{{ sync_status.state }}</span>
+          {% endif %}
+        </td>
+      </tr>
+      <tr>
+        <th>{{ _('Last updated') }}</th>
+        <td>
+          {% if sync_status.last_updated %}
+            <span class="date" title="{{ h.render_datetime(sync_status.last_updated, with_hours=True) }}">
+              {{ h.time_ago_from_timestamp(sync_status.last_updated) }}
+            </span>
+          {% else %}
+            {{ _('Never') }}
+          {% endif %}
+        </td>
+      </tr>
+      {% if sync_status.error and sync_status.state == 'error' %}
+      <tr>
+        <th>{{ _('Error') }}</th>
+        <td class="text-danger">{{ sync_status.error }}</td>
+      </tr>
+      {% endif %}
+    </table>
+  </div>
+  {% endif %}
   <hr class="mt-0">
   <div class="invisible" name=status>
     <table class="table table-bordered">

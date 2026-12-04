@@ -30,6 +30,7 @@ class AiembeddingsPlugin(p.SingletonPlugin):
     p.implements(p.IAuthFunctions)
     p.implements(p.IResourceUrlChange)
     p.implements(p.IResourceController, inherit=True)
+    p.implements(p.IPackageController, inherit=True)
     p.implements(p.ITemplateHelpers)
     p.implements(p.IBlueprint)
 
@@ -109,6 +110,7 @@ class AiembeddingsPlugin(p.SingletonPlugin):
             milvus_url=resource_dict["milvusUrl"],
             collection_name=resource_dict["milvusCollection"],
             filter=f'dataset_id == "{dataset_id}" and source == "{source_url}"',
+            milvus_token=p.toolkit.config.get("ckanext.aiembeddings.milvus_token"),
         )
         status = deletion_result["code"]
         if status == 0:
@@ -128,6 +130,45 @@ class AiembeddingsPlugin(p.SingletonPlugin):
                 status,
                 deletion_result,
             )
+
+    # IPackageController
+
+    def after_dataset_update(self, context: Context, pkg_dict: dict[str, Any]):
+        """Enqueue a Milvus metadata sync after a dataset has been updated.
+
+        Skipped if the update was caused by the extension's own maintenance of its derived
+        resources (flagged via ``backend.SKIP_METADATA_SYNC_CONTEXT_KEY`` in the context).
+        """
+        if context.get(backend.SKIP_METADATA_SYNC_CONTEXT_KEY):
+            log.debug(
+                "after_dataset_update for dataset %s caused by internal resource change, "
+                "skipping metadata sync",
+                pkg_dict.get("id", "unknown"),
+            )
+            return
+        log.info("after_dataset_update triggered for dataset %s", pkg_dict.get("id", "unknown"))
+        context = {"model": model, "ignore_auth": True}
+        try:
+            p.toolkit.get_action("aiembeddings_sync_metadata")(
+                context,
+                {"pkg_id": pkg_dict["id"]},
+            )
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            log.error("Failed to enqueue metadata sync for dataset %s: %s", pkg_dict["id"], e)
+
+    def after_dataset_delete(  # pylint: disable=unused-argument
+        self, context: Context, pkg_dict: dict[str, Any]
+    ):
+        """Delete all Milvus vectors of a dataset after it has been deleted."""
+        dataset_id = pkg_dict.get("id")
+        if not dataset_id:
+            return
+        log.info("after_dataset_delete triggered for dataset %s", dataset_id)
+        try:
+            count = backend.delete_vectors_for_dataset(dataset_id)
+            log.info("Deleted %s vectors for deleted dataset %s", count, dataset_id)
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            log.error("Failed to delete vectors for dataset %s: %s", dataset_id, e)
 
     def _sumbit_to_embedding(self, context, resource_dict: dict[str, Any]):
         # log.debug(context)
