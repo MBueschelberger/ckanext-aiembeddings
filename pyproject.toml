@@ -67,7 +67,7 @@ exclude_dirs = ["tests"]
 
 [tool.bumpver]
 current_version = "1.0.0"
-version_pattern = "MAJOR.MINOR.PATCH"
+version_pattern = "MAJOR.MINOR.PATCH[PYTAGNUM]"
 commit_message = "bump version {old_version} -> {new_version}"
 tag_message = "{new_version}"
 tag = true
