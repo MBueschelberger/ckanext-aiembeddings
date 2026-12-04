@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ckanext-aiembeddings"
-version = "1.0.0"
+version = "1.1.0rc0"
 description = "CKAN extension that chunks and embeds documents and stores the vectors in Milvus for AI applications"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -66,7 +66,7 @@ known_first_party = ["ckanext"]
 exclude_dirs = ["tests"]
 
 [tool.bumpver]
-current_version = "1.0.0"
+current_version = "1.1.0rc0"
 version_pattern = "MAJOR.MINOR.PATCH[PYTAGNUM]"
 commit_message = "bump version {old_version} -> {new_version}"
 tag_message = "{new_version}"
