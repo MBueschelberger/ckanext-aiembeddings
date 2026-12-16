@@ -58,6 +58,21 @@ def aiembeddings_update_status(context, data_dict):
     return task_status_show(context, data_dict)
 
 
+def aiembeddings_sync_metadata(context, data_dict):
+    """Authorize syncing dataset metadata to Milvus (requires ``package_update``)."""
+    return aiembeddings_auth(context, data_dict)
+
+
+def aiembeddings_cleanup(context, data_dict):  # pylint: disable=unused-argument
+    """Authorize the orphaned-vector cleanup; only sysadmins (or ignore_auth) may run it."""
+    if context.get("ignore_auth", False):
+        return {"success": True}
+    user = context.get("auth_user_obj")
+    if user and user.sysadmin:
+        return {"success": True}
+    return {"success": False, "msg": "Only sysadmins can run cleanup"}
+
+
 def get_auth_functions():
     """Return the auth functions provided by this extension."""
     return {
@@ -65,4 +80,6 @@ def get_auth_functions():
         "aiembeddings_update": aiembeddings_update,
         "aiembeddings_update_status": aiembeddings_update_status,
         "aiembeddings_search": aiembeddings_search,
+        "aiembeddings_sync_metadata": aiembeddings_sync_metadata,
+        "aiembeddings_cleanup": aiembeddings_cleanup,
     }

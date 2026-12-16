@@ -38,9 +38,39 @@ jobs:
       - run: pip install --upgrade pip setuptools wheel
       - run: pip-audit --skip-editable
 
+  smoke:
+    name: Install and load (CKAN ${{ matrix.ckan-version }})
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ckan-version: "2.12"
+            ckan-image: "ckan/ckan-dev:2.12"
+          - ckan-version: "2.11"
+            ckan-image: "ckan/ckan-dev:2.11-py3.10"
+          - ckan-version: "2.10"
+            ckan-image: "ckan/ckan-dev:2.10-py3.10"
+    # no tests yet: installing next to CKAN catches a broken CKAN (e.g. a sqlalchemy<2 pin)
+    # and plugin import errors
+    container:
+      image: ${{ matrix.ckan-image }}
+      options: --user root
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: pip install -e ".[dev]"
+
+      # not `pip check`: the CKAN images ship sphinx pins that the [dev] tools (twine) conflict with,
+      # which has nothing to do with this plugin. Importing ckan.model catches the real problem, a
+      # sqlalchemy pin that downgrades the SQLAlchemy CKAN needs.
+      - name: Plugin loads next to CKAN
+        run: python -c "import ckan.model, ckanext.aiembeddings.plugin"
+
   build:
     if: github.event_name != 'schedule'
-    needs: [lint, pip-audit]
+    needs: [lint, pip-audit, smoke]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

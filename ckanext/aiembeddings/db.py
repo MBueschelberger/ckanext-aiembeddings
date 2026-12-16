@@ -38,8 +38,8 @@ def init(db_uri: str = "", echo=False):
     if not db_uri:
         db_uri = toolkit.config.get("ckanext.aiembeddings.db_url")
     global ENGINE, _METADATA, JOBS_TABLE, METADATA_TABLE, LOGS_TABLE  # pylint: disable=W0603
-    ENGINE = sqlalchemy.create_engine(db_uri, echo=echo, convert_unicode=True)
-    _METADATA = sqlalchemy.MetaData(ENGINE)
+    ENGINE = sqlalchemy.create_engine(db_uri, echo=echo)
+    _METADATA = sqlalchemy.MetaData()
     JOBS_TABLE = _init_jobs_table()
     METADATA_TABLE = _init_metadata_table()
     LOGS_TABLE = _init_logs_table()
@@ -83,6 +83,15 @@ def delete_job(job_id):
     return msg
 
 
+def _mapping(row):
+    """Return the row as a mapping (column name -> value).
+
+    Row._mapping is SQLAlchemy's documented, public API in 1.4 and 2.x; the underscore only avoids
+    clashing with column names. Wrapped once so the pylint exemption lives in a single place.
+    """
+    return row._mapping  # pylint: disable=protected-access
+
+
 def get_job(job_id):
     """Return the job with the given job_id as a dict."""
     if job_id:
@@ -100,7 +109,7 @@ def get_job(job_id):
             if isinstance(value := getattr(result, field), datetime.datetime)
             else value
         )
-        for field in result.keys()
+        for field in _mapping(result).keys()
     }
 
     result_dict["metadata"] = _get_metadata(job_id)
@@ -211,7 +220,7 @@ def _update_job(job_id, job_dict):
     if "data" in job_dict:
         job_dict["data"] = str(job_dict["data"])
 
-    with ENGINE.connect() as conn:
+    with ENGINE.begin() as conn:
         conn.execute(JOBS_TABLE.update().where(JOBS_TABLE.c.job_id == job_id).values(**job_dict))
 
 
@@ -351,10 +360,13 @@ def _get_metadata(job_id):
             METADATA_TABLE.select().where(METADATA_TABLE.c.job_id == job_id)
         ).fetchall()
 
-    metadata = {
-        row["key"]: json.loads(row["value"]) if row["type"] == "json" else row["value"]
-        for row in results
-    }
+    metadata = {}
+    for row in results:
+        mapping = _mapping(row)
+        value = mapping["value"]
+        if mapping["type"] == "json":
+            value = json.loads(value)
+        metadata[mapping["key"]] = value
     return metadata
 
 
@@ -365,7 +377,7 @@ def _get_logs(job_id):
     with ENGINE.connect() as conn:
         results = conn.execute(LOGS_TABLE.select().where(LOGS_TABLE.c.job_id == job_id)).fetchall()
 
-    results = [dict(result) for result in results]
+    results = [dict(_mapping(result)) for result in results]
 
     for result in results:
         result.pop("job_id")

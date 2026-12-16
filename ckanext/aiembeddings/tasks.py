@@ -37,7 +37,7 @@ COLLECTION_NAME = backend.sanitize_string(
 REQUEST_TIMEOUT = 300  # 5 minutes for individual requests
 PROCESSING_TIMEOUT = 1800  # 30 minutes for processing
 UPLOAD_TIMEOUT = 600  # 10 minutes for uploads
-TOKEN_LIMIT = 16000
+TOKEN_LIMIT = int(toolkit.config.get("ckanext.aiembeddings.token_limit", 450))
 
 # Retry configuration
 RETRY_TOTAL = 3
@@ -291,27 +291,9 @@ def process_embedding(
         )
         logger.debug("Embedding Response: %s", filename)
 
-        # Handle existing embeddings
+        # Look up existing embedding resource for update (not deletion)
         res = backend.resource_search(context, dataset_id=dataset_id, name=filename)
-        if res:
-            res_id_embed = res["id"]
-            # Delete existing vectors when updating
-            dataset_id_existing = res["package_id"]
-            source_url = res["hadPrimarySource"]
-            deletion_result = backend.milvus_delete_vectors(
-                milvus_url=res["milvusUrl"],
-                collection_name=res["milvusCollection"],
-                filter=f'dataset_id == "{dataset_id_existing}" and source == "{source_url}"',
-                milvus_token=MILVUS_TOKEN,
-            )
-            if deletion_result["code"] == 200:
-                logger.info("Deleted existing vectors for dataset %s", dataset_id_existing)
-            else:
-                logger.warning(
-                    "Vector deletion returned %s: %s", deletion_result["code"], deletion_result
-                )
-        else:
-            res_id_embed = None
+        res_id_embed = res["id"] if res else None
 
         # Upload embeddings file
         res = backend.file_upload(
@@ -395,7 +377,7 @@ def create_vector_metadata(
         "resource_id": source_res["id"],
         "source": source_res["url"],
         "title": source_res.get("title", ""),
-        "author": source_res.get("author", package_res["author"]) or "",
+        "author": source_res.get("author", package_res.get("author", "")) or "",
         "description": source_res.get("description") or package_res.get("notes", "no description"),
         "owner": package_res["creator_user_id"],
         "groups": [group["name"] for group in package_res["groups"]],
@@ -507,6 +489,16 @@ def perform_main_processing(  # pylint: disable=R0913,R0917,R0914
         ensure_milvus_collection(logger)
         update_job_status(callback_url, job_dict, "running")
 
+        # Delete existing vectors before insert to prevent duplicates
+        delete_filter = f'dataset_id == "{dataset_id}" ' f'and source == "{source_res["url"]}"'
+        deletion_result = backend.milvus_delete_vectors(
+            milvus_url=MILVUS_URL,
+            collection_name=COLLECTION_NAME,
+            filter=delete_filter,
+            milvus_token=MILVUS_TOKEN,
+        )
+        logger.info(f"Deleted existing vectors before insert: {deletion_result}")
+
         vector_meta = create_vector_metadata(source_res, package_res, dataset_id, dataset_url)
         upload_vectors_to_milvus(
             filedata,
@@ -607,6 +599,102 @@ def update(  # pylint: disable=too-many-arguments,too-many-positional-arguments
 
     finally:
         # Cleanup
+        try:
+            db.ENGINE.dispose()
+        except Exception:  # nosec B110 # pylint: disable=broad-exception-caught
+            pass  # best-effort engine cleanup must not mask the job result
+
+
+def update_sync_task_status(  # pylint: disable=unused-argument
+    dataset_id: str, job_id: str, state: str, error: str | None = None
+) -> None:
+    """Update the task_status entry for a metadata sync job."""
+    try:
+        task = toolkit.get_action("task_status_show")(
+            {"ignore_auth": True},
+            {"entity_id": dataset_id, "task_type": "aiembeddings", "key": "aiembeddings_sync"},
+        )
+        task["state"] = state
+        task["last_updated"] = str(datetime.datetime.utcnow())
+        if error:
+            task["error"] = error
+        toolkit.get_action("task_status_update")({"ignore_auth": True}, task)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        logging.getLogger().error("Failed to update sync task status: %s", e)
+
+
+def sync_metadata(  # pylint: disable=too-many-locals
+    dataset_url: str,
+    dataset_id: str,
+    callback_url: str,  # pylint: disable=unused-argument
+    last_updated: str,
+) -> str | None:
+    """
+    Sync dataset metadata to Milvus without re-embedding.
+
+    Queries all existing vectors for the dataset from Milvus and re-inserts
+    them with fresh metadata from CKAN.
+    """
+    _metadata, job_dict = initialize_job_data(
+        dataset_url, dataset_id, res_id="metadata_sync", last_updated=last_updated
+    )
+
+    try:
+        job_id = get_current_job().id
+        db.init()
+
+        with managed_session_and_logger(job_id, job_dict) as (_session, logger):
+            update_sync_task_status(dataset_id, job_id, "running")
+
+            if not MILVUS_URL:
+                logger.info("No Milvus URL configured, skipping metadata sync")
+                update_sync_task_status(dataset_id, job_id, "complete")
+                return None
+
+            package_res = toolkit.get_action("package_show")(
+                {"ignore_auth": True}, {"id": dataset_id}
+            )
+
+            source_resources = [
+                res
+                for res in package_res.get("resources", [])
+                if "hadPrimarySource" not in res and "wasGeneratedBy" not in res
+            ]
+
+            if not source_resources:
+                logger.info("No source resources found, skipping metadata sync")
+                update_sync_task_status(dataset_id, job_id, "complete")
+                return None
+
+            ensure_milvus_collection(logger)
+
+            source_res = source_resources[0]
+            vector_meta = create_vector_metadata(source_res, package_res, dataset_id, dataset_url)
+
+            logger.info("Syncing metadata for dataset %s", dataset_id)
+            result = backend.milvus_update_dataset_metadata(
+                milvus_url=MILVUS_URL,
+                collection_name=COLLECTION_NAME,
+                dataset_id=dataset_id,
+                new_metadata=vector_meta,
+                milvus_token=MILVUS_TOKEN,
+            )
+            if result:
+                logger.info("Metadata sync result: %s", result)
+            else:
+                logger.info("No vectors found in Milvus for dataset %s", dataset_id)
+
+            logger.info("Metadata sync completed")
+            update_sync_task_status(dataset_id, job_id, "complete")
+            db.mark_job_as_completed(job_id, data={"type": "metadata_sync"})
+            return None
+
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        logging.getLogger().error("Metadata sync error: %s", e)
+        update_sync_task_status(dataset_id, job_id, "error", str(e))
+        return "error"
+
+    finally:
         try:
             db.ENGINE.dispose()
         except Exception:  # nosec B110 # pylint: disable=broad-exception-caught
