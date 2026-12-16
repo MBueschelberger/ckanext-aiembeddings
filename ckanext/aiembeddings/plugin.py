@@ -65,6 +65,7 @@ class AiembeddingsPlugin(p.SingletonPlugin):
         declaration.declare(group.collection_name, "localhost")
         declaration.declare(group.default_formats, "markdown")
         declaration.declare(group.job_timeout, 1800)
+        declaration.declare(group.token_limit, 450)
 
     # IResourceUrlChange
 
