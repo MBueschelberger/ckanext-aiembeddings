@@ -42,6 +42,7 @@ CKAN extension that automates AI embedding pipelines for documents. Resources ar
 pip install -e ".[dev]"
 pre-commit install
 pre-commit run --all-files
+pytest   # needs CKAN installed (CI: ckan/ckan-dev images), but no CKAN config, DB, Solr or Redis
 ```
 
 Extension entry point: `aiembeddings=ckanext.aiembeddings.plugin:AiembeddingsPlugin`
