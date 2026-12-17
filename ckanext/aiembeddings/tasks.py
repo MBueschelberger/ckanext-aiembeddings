@@ -121,14 +121,13 @@ def managed_session_and_logger(job_id: str, job_dict: dict[str, Any]):
 
 @contextmanager
 def database_connection():
-    """Context manager for database connections."""
-    conn = None
-    try:
-        conn = db.ENGINE.connect()
+    """Context manager for a database connection that commits on success.
+
+    SQLAlchemy 2 no longer autocommits, so a plain ``connect()`` would roll the writes back
+    on close.
+    """
+    with db.ENGINE.begin() as conn:
         yield conn
-    finally:
-        if conn:
-            conn.close()
 
 
 def update_job_status(
